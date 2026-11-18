@@ -217,6 +217,12 @@ def _build_index_model(
                     name=f"{table_name}_{field_name}_trgm",
                 )
             )
+        elif field_obj.is_multivalued:
+            # A filter on a multi-value field is array containment (``@>``).
+            # Without a GIN index on the array it reads every row.
+            db_indexes.append(
+                GinIndex(fields=[field_name], name=f"{table_name}_{field_name}_gin")
+            )
 
     meta = type(
         "Meta",

@@ -27,6 +27,7 @@ from django.db.migrations.operations.models import DeleteModel
 from django.db.migrations.state import ProjectState
 from django.db.models import FloatField, Value
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from haystack import connections
 from haystack import indexes as haystack_indexes
 from haystack.fields import (
@@ -1498,12 +1499,15 @@ class TestBuildSchema(TestCase):
         assert schema[MockModel]._meta.unique_together == (("django_ct", "django_id"),)
 
     def test_gin_index_on_search_vector(self):
-        """_meta.indexes has one GinIndex whose fields contains 'search_vector'."""
+        """_meta.indexes has a GinIndex on 'search_vector', and one on each
+        multi-value field."""
         schema = generate_index_models()
         indexes = schema[MockModel]._meta.indexes
         gin_indexes = [idx for idx in indexes if isinstance(idx, GinIndex)]
-        assert len(gin_indexes) == 1
-        assert "search_vector" in gin_indexes[0].fields
+        assert [idx.fields for idx in gin_indexes] == [
+            ["search_vector"],
+            ["categories"],
+        ]
 
     def test_cache_returns_same_object(self):
         """Calling generate_index_models() twice returns identical model objects."""
@@ -3593,3 +3597,182 @@ class TestCountingIsCheap(TestCase):
         counts = sqs.facet_counts()["fields"]["author"]
         assert sum(n for _, n in counts) == MockModel.objects.count()
         assert not sqs.query._results or len(sqs.query._results) <= 1
+
+
+# ---------------------------------------------------------------------------
+# Indexes that are used, stable pages, and fuzzy matches in order
+# ---------------------------------------------------------------------------
+
+
+def _all_fields(name):
+    return AllFieldsModel.objects.create(
+        name=name,
+        is_active=True,
+        count=1,
+        rating=0,
+        price=0,
+        created_date=date(2020, 1, 1),
+        created_at=datetime(2020, 1, 1),
+    )
+
+
+class TestNgramSubstringUsesTheTrigramIndex(TestCase):
+    """Django renders ``icontains`` as ``UPPER(col) LIKE UPPER(pattern)``, which
+    an index on ``col`` cannot serve, so every substring search on an
+    NgramField read the whole table. It is written as ``ILIKE`` instead.
+    """
+
+    def setUp(self):
+        backend_setup(self, [AllFieldsSearchIndex()])
+        for name in (
+            "Burger King",
+            "Taco Bell",
+            "100% Beef",
+            "under_score",
+            "underXscore",
+        ):
+            _all_fields(name)
+        self.backend.update(AllFieldsSearchIndex(), AllFieldsModel.objects.all())
+
+    def tearDown(self):
+        backend_teardown(self)
+
+    def _names(self, sqs):
+        return {AllFieldsModel.objects.get(pk=r.pk).name for r in sqs}
+
+    def test_the_condition_is_one_the_index_serves(self):
+        with CaptureQueriesContext(connection) as captured:
+            list(
+                SearchQuerySet().models(AllFieldsModel).autocomplete(name_ngram="urge")
+            )
+        sql = "\n".join(q["sql"] for q in captured.captured_queries)
+        assert '"name_ngram" ILIKE' in sql
+        assert 'UPPER("' not in sql
+
+    def test_the_planner_can_use_the_index(self):
+        table = models_module.get_index_model(AllFieldsModel)._meta.db_table
+        with connection.cursor() as cursor:
+            cursor.execute("SET LOCAL enable_seqscan = off")
+            cursor.execute(
+                f"EXPLAIN SELECT 1 FROM {table} WHERE name_ngram ILIKE %s", ["%urge%"]
+            )
+            plan = "\n".join(row[0] for row in cursor.fetchall())
+        assert "name_ngram_trgm" in plan
+
+    def test_it_still_matches_whatever_the_case(self):
+        sqs = SearchQuerySet().models(AllFieldsModel).autocomplete(name_ngram="URGE")
+        assert self._names(sqs) == {"Burger King"}
+
+    def test_wildcard_characters_in_the_term_are_literal(self):
+        sqs = SearchQuerySet().models(AllFieldsModel).autocomplete(name_ngram="0%")
+        assert self._names(sqs) == {"100% Beef"}
+        sqs = SearchQuerySet().models(AllFieldsModel).autocomplete(name_ngram="r_s")
+        assert self._names(sqs) == {"under_score"}
+
+
+class TestPagesAreStable(TestCase):
+    """With nothing to rank the rows, or with ties, the order was left to the
+    plan, which differs between the queries for two pages: pages overlapped
+    and rows were skipped.
+    """
+
+    def setUp(self):
+        backend_setup(self, [AllFieldsSearchIndex()])
+        for n in range(40):
+            _all_fields(f"Widget {n}")
+        self.backend.update(AllFieldsSearchIndex(), AllFieldsModel.objects.all())
+
+    def tearDown(self):
+        backend_teardown(self)
+
+    def _ordered_sql(self, sqs):
+        with CaptureQueriesContext(connection) as captured:
+            list(sqs[0:10])
+        return [q["sql"] for q in captured.captured_queries if "LIMIT" in q["sql"]][0]
+
+    def test_an_unranked_query_is_ordered(self):
+        sqs = SearchQuerySet().models(AllFieldsModel).autocomplete(name_ngram="widget")
+        assert "ORDER BY" in self._ordered_sql(sqs)
+
+    def test_a_ranked_query_breaks_ties(self):
+        sql = self._ordered_sql(
+            SearchQuerySet().models(AllFieldsModel).auto_query("widget")
+        )
+        assert '"django_id" ASC' in sql.split("ORDER BY")[1]
+
+    def test_a_sorted_query_breaks_ties(self):
+        sqs = SearchQuerySet().models(AllFieldsModel).autocomplete(name_ngram="widget")
+        sql = self._ordered_sql(sqs.order_by("count"))
+        assert '"django_id" ASC' in sql.split("ORDER BY")[1]
+
+    def test_pages_cover_everything_once(self):
+        sqs = SearchQuerySet().models(AllFieldsModel).autocomplete(name_ngram="widget")
+        paged = [r.pk for start in range(0, 40, 7) for r in sqs[start : start + 7]]
+        assert len(paged) == 40
+        assert len(set(paged)) == 40
+
+
+class TestFuzzyMatchesAreRanked(TestCase):
+    """A fuzzy match with no text query is ranked by similarity."""
+
+    def setUp(self):
+        backend_setup(self, [AllFieldsSearchIndex()])
+        for name in (
+            "Amentum Special Mission Services",
+            "Aecom Special Missions Services",
+            "Aecom Special Missions Services Incorporated of Delaware",
+            "Taco Bell",
+        ):
+            _all_fields(name)
+        self.backend.update(AllFieldsSearchIndex(), AllFieldsModel.objects.all())
+
+    def tearDown(self):
+        backend_teardown(self)
+
+    def test_the_closest_comes_first_with_its_similarity_as_score(self):
+        sqs = (
+            SearchQuerySet()
+            .models(AllFieldsModel)
+            .filter(name_ngram__fuzzy="Aecom Special Missions Services")
+        )
+        names = [AllFieldsModel.objects.get(pk=r.pk).name for r in sqs]
+        assert names[0] == "Aecom Special Missions Services"
+        assert "Amentum Special Mission Services" in names
+        assert "Taco Bell" not in names
+        scores = [r.score for r in sqs]
+        assert scores[0] == pytest.approx(1.0)
+        assert scores == sorted(scores, reverse=True)
+
+    def test_a_text_query_still_ranks_by_text(self):
+        sqs = (
+            SearchQuerySet()
+            .models(AllFieldsModel)
+            .auto_query("special")
+            .filter(name_ngram__fuzzy="Aecom Special Missions Services")
+        )
+        assert len(sqs) >= 2
+        assert all(r.score < 1.0 for r in sqs)
+
+    def test_counting_twice_does_not_pile_up_terms(self):
+        sqs = (
+            SearchQuerySet()
+            .models(AllFieldsModel)
+            .filter(name_ngram__fuzzy="Taco Bell")
+        )
+        assert sqs.count() == 1
+        assert [r.score for r in sqs] == [pytest.approx(1.0)]
+
+
+class TestMultiValueFieldsAreIndexed(TestCase):
+    """A filter on a multi-value field is array containment, which needs a GIN
+    index on the array or it reads every row.
+    """
+
+    def test_the_index_model_declares_a_gin_index(self):
+        backend_setup(self, [MockSearchIndex()])
+        try:
+            model = models_module.get_index_model(MockModel)
+            gin = [i for i in model._meta.indexes if isinstance(i, GinIndex)]
+            assert any(i.fields == ["categories"] for i in gin)
+        finally:
+            backend_teardown(self)

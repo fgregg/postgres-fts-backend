@@ -139,7 +139,11 @@ class Migration(migrations.Migration):
                     django.contrib.postgres.indexes.GinIndex(
                         fields=["search_vector"],
                         name="haystack_index_core_mockmodel_sv_gin",
-                    )
+                    ),
+                    django.contrib.postgres.indexes.GinIndex(
+                        fields=["categories"],
+                        name="haystack_index_core_mockmodel_categories_gin",
+                    ),
                 ],
                 "unique_together": {("django_ct", "django_id")},
             },

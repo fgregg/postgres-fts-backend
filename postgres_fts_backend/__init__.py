@@ -13,12 +13,13 @@ from django.contrib.postgres.search import (
     SearchQuery,
     SearchRank,
     SearchVector,
+    TrigramSimilarity,
 )
 from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.db import DatabaseError
 from django.db import models as django_models
-from django.db.models import Count, F, FloatField, Func, Q, Value
-from django.db.models.functions import Trunc
+from django.db.models import BooleanField, Count, F, FloatField, Func, Q, Value
+from django.db.models.functions import Greatest, Trunc
 from django.utils.encoding import force_str
 from haystack import connections
 from haystack.backends import (
@@ -39,6 +40,20 @@ from postgres_fts_backend.models import (
     generate_index_models,
     get_index_model,
 )
+
+
+def _ilike(field: str, word: str) -> Func:
+    """``field ILIKE '%word%'``, with the word's own ``%``, ``_`` and ``\\``
+    taken literally. A condition a ``gin_trgm_ops`` index on the field serves.
+    """
+    literal = word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return Func(
+        F(field),
+        Value(f"%{literal}%"),
+        template="%(expressions)s",
+        arg_joiner=" ILIKE ",
+        output_field=BooleanField(),
+    )
 
 
 class FacetResults(TypedDict, total=False):
@@ -168,15 +183,34 @@ class IndexSearch:
             # The Q object references fields that don't exist on this model's
             # index table (e.g. cross-model search with model-specific fields).
             qs = index_model.objects.none()  # type: ignore[attr-defined]
+        fuzzy_terms = getattr(orm_query, "fuzzy_terms", None) or []
+        fuzzy_ranked = False
         if content_search_text:
             qs = qs.ranked(content_search_text, config=search_config)
+        elif fuzzy_terms:
+            # A fuzzy match with no text query has nothing else to rank it,
+            # so rank by how similar the match is: the closest come first.
+            similarities = [
+                TrigramSimilarity(field, value) for field, value in fuzzy_terms
+            ]
+            try:
+                qs = qs.annotate(
+                    rank=(
+                        Greatest(*similarities)
+                        if len(similarities) > 1
+                        else similarities[0]
+                    )
+                )
+                fuzzy_ranked = True
+            except FieldError:
+                qs = qs.annotate(rank=Value(0, output_field=FloatField()))
         else:
             qs = qs.annotate(rank=Value(0, output_field=FloatField()))
         return cls(
             qs,
             index,
             search_config,
-            has_rank=bool(content_search_text),
+            has_rank=bool(content_search_text) or fuzzy_ranked,
             search_text=content_search_text,
         )
 
@@ -335,11 +369,16 @@ class IndexSearch:
     ) -> list[SearchResult]:
         qs = self.qs
 
-        # Ordering
+        # Ordering — always include a tiebreaker for stable pagination. Without
+        # one, rows that tie (every row, when nothing ranks them) come back in
+        # whatever order the plan produces, and that differs between the
+        # queries for two pages: pages overlap and rows are skipped.
         if sort_by:
-            qs = qs.order_by(*sort_by)
+            qs = qs.order_by(*sort_by, DJANGO_ID)
         elif self.has_rank:
-            qs = qs.order_by(f"-{self.score_field}")
+            qs = qs.order_by(f"-{self.score_field}", DJANGO_ID)
+        else:
+            qs = qs.order_by(DJANGO_ID)
 
         # Pagination
         if end_offset is not None:
@@ -774,6 +813,7 @@ class ORMSearchQuery(BaseSearchQuery):
         super().__init__(using=using)
         self.query_filter = ORMSearchNode()
         self.content_search_text = None
+        self.fuzzy_terms: list[tuple[str, str]] = []
 
     def clean(self, query_fragment):
         if not isinstance(query_fragment, str):
@@ -820,6 +860,11 @@ class ORMSearchQuery(BaseSearchQuery):
         case-insensitive substring. Both lookups are accelerated by the field's
         ``gin_trgm_ops`` index (pg_trgm supports ``~*`` / ``ILIKE``), so no
         extra column or index is needed.
+
+        The substring match is written as ``ILIKE`` and not as Django's
+        ``icontains``. Django renders ``icontains`` as ``UPPER(col) LIKE
+        UPPER(pattern)``, and an index on ``col`` cannot serve a condition on
+        ``UPPER(col)``: every substring search read the whole table.
         """
         words = [w for w in re.split(r"\s+", str(value).strip()) if w]
         if not words:
@@ -830,7 +875,7 @@ class ORMSearchQuery(BaseSearchQuery):
             if edge:
                 query &= Q(**{f"{field}__iregex": r"\m" + re.escape(word)})
             else:
-                query &= Q(**{f"{field}__icontains": word})
+                query &= Q(_ilike(field, word))
         return query
 
     def build_query_fragment(self, field, filter_type, value):
@@ -855,6 +900,7 @@ class ORMSearchQuery(BaseSearchQuery):
             return Q(**{f"{field}__trigram_similar": value})
 
         if filter_type == "fuzzy":
+            self.fuzzy_terms.append((field, str(value)))
             return Q(**{f"{field}__trigram_similar": value})
 
         if filter_type == "in":
@@ -878,6 +924,9 @@ class ORMSearchQuery(BaseSearchQuery):
         return Q(**{f"{field}__{lookup}": value})
 
     def build_query(self):
+        # Rebuilt from the filter each time, so terms do not pile up when the
+        # query is built again for a count or another page.
+        self.fuzzy_terms = []
         final_query = self.query_filter.as_orm_query(self.build_query_fragment)
         if not final_query:
             return Q()
@@ -894,6 +943,7 @@ class ORMSearchQuery(BaseSearchQuery):
             search_kwargs.update(kwargs)
 
         final_query.content_search_text = self.content_search_text
+        final_query.fuzzy_terms = list(self.fuzzy_terms)
         search_kwargs["orm_query"] = final_query
 
         results = self.backend.search("*", **search_kwargs)
