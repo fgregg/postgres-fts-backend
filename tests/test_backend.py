@@ -3021,6 +3021,24 @@ class TestMultiValueField(TestCase):
             obj = MockModel.objects.get(pk=r.pk)
             assert obj.author.endswith("2")
 
+    def test_filter_range_matches_any_value(self):
+        """A range on a MultiValueField matches where any of its values is in
+        it, as Solr and Elasticsearch match one."""
+        everyone = {obj.pk for obj in MockModel.objects.all()}
+        primary = {obj.pk for obj in MockModel.objects.filter(author__endswith="1")}
+        secondary = {
+            obj.pk for obj in MockModel.objects.filter(author__endswith="2")
+        }
+        found = lambda **f: {int(r.pk) for r in SearchQuerySet().filter(**f)}  # noqa: E731
+        # "general" < "primary" < "secondary"
+        assert found(categories__gt="primary") == secondary
+        assert found(categories__gte="primary") == primary | secondary
+        assert found(categories__lt="primary") == everyone
+        assert found(categories__lte="general") == everyone
+        assert found(categories__gt="secondary") == set()
+        assert found(categories__range=["p", "q"]) == primary
+        assert found(categories__range=["h", "o"]) == set()
+
     def test_facet_counts(self):
         """Faceting on a MultiValueField should count each value separately."""
         sqs = SearchQuerySet().facet("categories")

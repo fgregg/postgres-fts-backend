@@ -56,6 +56,52 @@ def _ilike(field: str, word: str) -> Func:
     )
 
 
+
+def _as_text(value: Any) -> str:
+    """A value as a MultiValueField holds it: dates and datetimes in ISO form."""
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return force_str(value)
+
+
+class _AnyOf(django_models.Lookup):
+    """Whether any element of an array stands in a comparison with a value:
+    `EXISTS (SELECT 1 FROM unnest(col) v WHERE v >= %s)`."""
+
+    comparison = ""
+
+    def get_db_prep_lookup(self, value, connection):
+        return ("%s", list(value) if self.comparison == "between" else [value])
+
+    def as_sql(self, compiler, connection):
+        lhs, lhs_params = self.process_lhs(compiler, connection)
+        _, rhs_params = self.process_rhs(compiler, connection)
+        if self.comparison == "between":
+            test = "v BETWEEN %s AND %s"
+        else:
+            test = f"v {self.comparison} %s"
+        return (
+            f"EXISTS (SELECT 1 FROM unnest({lhs}) AS v WHERE {test})",
+            [*lhs_params, *rhs_params],
+        )
+
+
+_ANY_LOOKUPS = {}
+for _name, _comparison in (
+    ("gt", ">"),
+    ("gte", ">="),
+    ("lt", "<"),
+    ("lte", "<="),
+    ("range", "between"),
+):
+    _lookup = type(
+        f"AnyOf_{_name}",
+        (_AnyOf,),
+        {"lookup_name": f"any_{_name}", "comparison": _comparison},
+    )
+    ArrayField.register_lookup(_lookup)
+    _ANY_LOOKUPS[_name] = f"any_{_name}"
+
 class FacetResults(TypedDict, total=False):
     fields: dict[str, list[tuple[Any, int]]]
     dates: dict[str, list[tuple[Any, int]]]
@@ -913,6 +959,16 @@ class ORMSearchQuery(BaseSearchQuery):
         # For MultiValueField (ArrayField), use array containment.
         if filter_type == "exact" and self._is_multivalued(field):
             return Q(**{f"{field}__contains": [value]})
+
+        # A range on a MultiValueField matches where any of its values is in
+        # it, as Solr and Elasticsearch match one. The values are text, so
+        # they compare as text: ISO dates order as dates, numbers do not.
+        if filter_type in _ANY_LOOKUPS and self._is_multivalued(field):
+            if filter_type == "range":
+                value = [_as_text(value[0]), _as_text(value[1])]
+            else:
+                value = _as_text(value)
+            return Q(**{f"{field}__{_ANY_LOOKUPS[filter_type]}": value})
 
         # contains/startswith/endswith → case-insensitive Django lookups
         lookup = {
