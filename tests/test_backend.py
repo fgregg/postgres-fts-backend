@@ -488,6 +488,13 @@ class TestScoringAndOrdering(TestCase):
         for result in results["results"]:
             assert result.score > 0
 
+    def test_words_together_rank_as_together(self):
+        """The stored vector is ranked, not its text parsed again into another: in that one each lexeme's positions
+        are words between the lexemes, so words side by side are far apart, and rank next to nothing."""
+        results = self.backend.search("default indexing behavior")
+        assert results["hits"] == 1
+        assert results["results"][0].score > 0.01
+
     def test_order_by_relevance(self):
         """Results should be ordered by descending relevance score by default."""
         results = self.backend.search("indexing")

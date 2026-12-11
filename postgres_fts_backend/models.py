@@ -22,7 +22,7 @@ def _rank_expr(sq: SearchQuery) -> ExpressionWrapper:
     Haystack's index-time document boost (``prepared_data['boost']``).
     """
     return ExpressionWrapper(
-        SearchRank("search_vector", sq, cover_density=True, normalization=32)
+        SearchRank(F("search_vector"), sq, cover_density=True, normalization=32)
         * F("boost"),
         output_field=FloatField(),
     )
