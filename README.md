@@ -68,9 +68,9 @@ python manage.py migrate postgres_fts_backend
 
 Run these two commands again whenever you change a `SearchIndex` definition.
 
-### Ranking: BM25, any of the words
+### Ranking: BM25, any of the rare words
 
-A text search matches documents holding *any* of the query's words and ranks
+A text search matches documents holding *any* of the query's rare words and ranks
 them by [BM25](https://en.wikipedia.org/wiki/Okapi_BM25): a word counts for more
 the fewer documents hold it, and a match counts for more in a shorter document.
 PostgreSQL's own `ts_rank` has no notion of how rare a word is, and its usual
@@ -82,7 +82,24 @@ SearchQuerySet().filter(content='"acme widgets" ltd')  # the phrase, then any ot
 SearchQuerySet().filter(content="acme -widgets")       # acme, without widgets
 ```
 
-A quoted phrase must be found whole, and a word after `-` excludes. A word
+A quoted phrase must be found whole, and a word after `-` excludes.
+
+A word is *common* when more than 0.5% of an index's documents hold it, and more
+than 100 ("inc" among company names, "the" in prose). A document holding only
+common words of the query is no match for it, though those words still add to
+the rank of the documents that are; where every word of the query is common,
+all are needed. This is Lucene's common terms query, and keeps a query with a
+common word from matching most of the index. The share is a connection option:
+
+```python
+HAYSTACK_CONNECTIONS = {
+    "default": {
+        "ENGINE": "postgres_fts_backend.PostgresFTSEngine",
+        "COMMON_WORD_SHARE": 0.01,
+    },
+}
+```
+ A word
 counts once in a document (BM25 with binary term frequency, k1 = 1.2,
 b = 0.75), and a document's length is its number of distinct words.
 
@@ -97,9 +114,8 @@ them again:
 python manage.py rebuild_bm25_statistics
 ```
 
-Every document holding any word of the query is scored, so a query made of a
-very common word costs in proportion to the documents holding it: about 50 ms
-for a word in most of 100,000 short documents.
+Every document matching the query is scored, so a query costs in proportion to
+its matches: a few milliseconds for a company name among 100,000.
 
 ### Fuzzy search
 

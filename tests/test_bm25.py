@@ -23,7 +23,7 @@ def foo(result):
     return result.text.split("\n")[0].strip()
 
 
-class TestBM25(TestCase):
+class Indexed(TestCase):
     def setUp(self):
         self.index = MockSearchIndex()
         backend_setup(self, [self.index])
@@ -46,6 +46,8 @@ class TestBM25(TestCase):
     def statistics(self):
         return dict(self.Model.terms_model.objects.values_list("term", "df"))
 
+
+class TestBM25(Indexed):
     def test_any_word_matches(self):
         assert set(self.found("delta nowhere")) == {
             "alpha delta",
@@ -130,3 +132,46 @@ class TestBM25(TestCase):
         self.Model.terms_model.objects.filter(term="alpha").update(df=99)
         call_command("rebuild_bm25_statistics", verbosity=0)
         assert self.statistics()["alpha"] == 4
+
+
+class TestCommonWords(Indexed):
+    """Over 30% of these four documents: alpha, beta, gamma, delta and the author,
+    writer. Rare: zeta, omega, epsilon."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest.mock import patch  # noqa: PLC0415
+
+        from haystack import connections  # noqa: PLC0415
+
+        for p in (
+            patch.object(bm25, "COMMON_AT_LEAST", 0),
+            patch.dict(connections["default"].options, {"COMMON_WORD_SHARE": 0.3}),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    LONG = "zeta omega alpha beta gamma delta epsilon"
+
+    def test_a_document_must_hold_a_rare_word(self):
+        assert self.found("alpha zeta") == [self.LONG]
+
+    def test_where_every_word_is_common_all_are_needed(self):
+        assert set(self.found("alpha delta")) == {"alpha delta", self.LONG}
+
+    def test_a_rare_word_no_document_holds_finds_nothing(self):
+        assert self.found("alpha nowhere") == []
+
+    def test_common_words_still_rank(self):
+        (doc,) = self.backend.search("epsilon delta")["results"]
+        n, avgdl = 4, sum(TEXTS.values()) / 4
+        idf = sum(math.log(1 + (n - df + 0.5) / (df + 0.5)) for df in (1, 2))
+        norm = 1 + bm25.K1 * (1 - bm25.B + bm25.B * 8 / avgdl)
+        assert abs(doc.score - idf * (bm25.K1 + 1) / norm) < 1e-9
+
+    def test_the_count_is_of_the_matches(self):
+        assert self.backend.search("alpha delta")["hits"] == 2
+
+    def test_a_word_in_few_documents_is_never_common(self):
+        bm25.COMMON_AT_LEAST = 100  # undone by the patch's cleanup
+        assert len(self.found("alpha zeta")) == 4
