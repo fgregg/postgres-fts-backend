@@ -68,6 +68,39 @@ python manage.py migrate postgres_fts_backend
 
 Run these two commands again whenever you change a `SearchIndex` definition.
 
+### Ranking: BM25, any of the words
+
+A text search matches documents holding *any* of the query's words and ranks
+them by [BM25](https://en.wikipedia.org/wiki/Okapi_BM25): a word counts for more
+the fewer documents hold it, and a match counts for more in a shorter document.
+PostgreSQL's own `ts_rank` has no notion of how rare a word is, and its usual
+query needs every word, so neither is used.
+
+```python
+SearchQuerySet().filter(content="acme widgets")       # acme or widgets, best first
+SearchQuerySet().filter(content='"acme widgets" ltd')  # the phrase, then any other word
+SearchQuerySet().filter(content="acme -widgets")       # acme, without widgets
+```
+
+A quoted phrase must be found whole, and a word after `-` excludes. A word
+counts once in a document (BM25 with binary term frequency, k1 = 1.2,
+b = 0.75), and a document's length is its number of distinct words.
+
+The word statistics BM25 needs (how many documents hold each word, how many
+documents there are, their mean length) are kept in a table beside each index
+table, `<index table>_terms`, by the backend's own writes (`update`, `remove`,
+`clear`). An index built before this table existed gets its statistics on its
+first search. If you write to an index table yourself, past the backend, make
+them again:
+
+```bash
+python manage.py rebuild_bm25_statistics
+```
+
+Every document holding any word of the query is scored, so a query made of a
+very common word costs in proportion to the documents holding it: about 50 ms
+for a word in most of 100,000 short documents.
+
 ### Fuzzy search
 
 Fuzzy queries use PostgreSQL's trigram similarity matching (`pg_trgm`):

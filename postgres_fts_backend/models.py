@@ -6,38 +6,35 @@ from typing import Any
 
 from django.contrib.postgres.fields import ArrayField
 from django.contrib.postgres.indexes import GinIndex, OpClass
-from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVectorField
+from django.contrib.postgres.search import SearchVectorField
 from django.db import connection, models
 from django.db.models import ExpressionWrapper, F, FloatField, Value
 from django.db.models.functions import Cast
 from haystack import connections as haystack_connections
 from haystack import indexes as haystack_indexes
 
+from postgres_fts_backend import bm25
 
-def _rank_expr(sq: SearchQuery) -> ExpressionWrapper:
-    """Text-relevance rank scaled by the per-document ``boost`` field.
 
-    SearchRank scores the FTS ``search_vector`` match; multiplying by ``boost``
-    (a FloatField defaulting to 1.0, so a no-op for un-boosted documents) honors
-    Haystack's index-time document boost (``prepared_data['boost']``).
-    """
+def _rank_expr(index_model, search_text: str, config: str) -> ExpressionWrapper:
+    """The BM25 score of the text's words, scaled by the per-document ``boost``
+    field (Haystack's index-time ``prepared_data['boost']``, 1.0 by default)."""
     return ExpressionWrapper(
-        SearchRank(F("search_vector"), sq, cover_density=True, normalization=32)
-        * F("boost"),
+        bm25.score(index_model, search_text, config) * F("boost"),
         output_field=FloatField(),
     )
 
 
 class IndexQuerySet(models.QuerySet):
     def search(self, search_text: str, config: str = "english") -> IndexQuerySet:
-        """Full-text filter + rank annotation in one call."""
-        sq = SearchQuery(search_text, search_type="websearch", config=config)
-        return self.filter(search_vector=sq).annotate(rank=_rank_expr(sq))
+        """The documents matching the text (any of its words), ranked by BM25."""
+        match = bm25.matching(search_text, config)
+        qs = self.filter(search_vector=match) if match is not None else self.none()
+        return qs.annotate(rank=_rank_expr(self.model, search_text, config))
 
     def ranked(self, search_text: str, config: str = "english") -> IndexQuerySet:
         """Add rank annotation only (when filter is applied separately)."""
-        sq = SearchQuery(search_text, search_type="websearch", config=config)
-        return self.annotate(rank=_rank_expr(sq))
+        return self.annotate(rank=_rank_expr(self.model, search_text, config))
 
     def aligned_union(self, other: IndexQuerySet) -> AlignedUnionQuerySet:
         """Start a chainable aligned union with another queryset.
@@ -250,9 +247,32 @@ def _build_index_model(
         return [e for e in _base_check(**kwargs) if e.id != "models.E034"]
 
     setattr(model_cls, "check", classmethod(_check))
+    model_cls.terms_model = _build_terms_model(class_name, table_name)  # type: ignore[attr-defined]
 
     _index_models_cache[class_name] = model_cls
     return model_cls
+
+
+def _build_terms_model(class_name: str, table_name: str) -> type[models.Model]:
+    """The BM25 statistics beside an index table: each word's document
+    frequency, and (the row for the empty word) the index's document count and
+    summed length. See ``bm25``."""
+    meta = type(
+        "Meta",
+        (),
+        {"app_label": "postgres_fts_backend", "db_table": f"{table_name}_terms"},
+    )
+    return type(
+        f"{class_name}Terms",
+        (models.Model,),
+        {
+            "__module__": "postgres_fts_backend.models",
+            "term": models.TextField(primary_key=True),
+            "df": models.BigIntegerField(),
+            "length": models.BigIntegerField(),
+            "Meta": meta,
+        },
+    )
 
 
 def get_index_model(source_model: type[models.Model]) -> type[models.Model]:

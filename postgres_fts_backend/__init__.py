@@ -10,13 +10,11 @@ from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.contrib.postgres.search import (
     SearchHeadline,
-    SearchQuery,
-    SearchRank,
     SearchVector,
     TrigramSimilarity,
 )
 from django.core.exceptions import FieldDoesNotExist, FieldError
-from django.db import DatabaseError
+from django.db import DatabaseError, transaction
 from django.db import models as django_models
 from django.db.models import BooleanField, Count, F, FloatField, Func, Q, Value
 from django.db.models.functions import Greatest, Trunc
@@ -34,6 +32,7 @@ from haystack.indexes import EdgeNgramField, NgramField, SearchIndex
 from haystack.models import SearchResult
 from haystack.utils import get_model_ct
 
+from postgres_fts_backend import bm25
 from postgres_fts_backend.models import (
     AlignedUnionQuerySet,
     IndexQuerySet,
@@ -54,7 +53,6 @@ def _ilike(field: str, word: str) -> Func:
         arg_joiner=" ILIKE ",
         output_field=BooleanField(),
     )
-
 
 
 def _as_text(value: Any) -> str:
@@ -101,6 +99,7 @@ for _name, _comparison in (
     )
     ArrayField.register_lookup(_lookup)
     _ANY_LOOKUPS[_name] = f"any_{_name}"
+
 
 class FacetResults(TypedDict, total=False):
     fields: dict[str, list[tuple[Any, int]]]
@@ -314,9 +313,9 @@ class IndexSearch:
         if self.search_text is None:
             return
         content_field = self.index.get_content_field()
-        sq = SearchQuery(
-            self.search_text, search_type="websearch", config=self.search_config
-        )
+        sq = bm25.matching(self.search_text, self.search_config)
+        if sq is None:
+            return
         self.qs = self.qs.annotate(
             headline=SearchHeadline(content_field, sq, config=self.search_config)
         )
@@ -329,10 +328,7 @@ class IndexSearch:
         combined: Any = F("rank")
         for i, (term, weight) in enumerate(boost_dict.items()):
             alias = f"_boost_{i}"
-            bq = SearchQuery(term, search_type="websearch", config=self.search_config)
-            annotations[alias] = SearchRank(
-                "search_vector", bq, cover_density=True, normalization=32
-            )
+            annotations[alias] = bm25.score(self.qs.model, term, self.search_config)
             combined = combined * (1.0 + F(alias) * weight)
         annotations["_boosted_rank"] = combined
         self.qs = self.qs.annotate(**annotations)
@@ -647,18 +643,26 @@ class PostgresFTSSearchBackend(BaseSearchBackend):
                 )
 
             if rows:
-                index_model.objects.bulk_create(
-                    rows,
-                    update_conflicts=True,
-                    unique_fields=["django_ct", "django_id"],
-                    update_fields=[*field_names, "boost"],
-                )
-                index_model.objects.filter(
-                    django_ct=get_model_ct(model),
-                    django_id__in=[r.django_id for r in rows],
-                ).update(
-                    search_vector=SearchVector(content_field, config=self.search_config)
-                )
+                with transaction.atomic():
+                    ct = get_model_ct(model)
+                    ids = [r.django_id for r in rows]
+                    written = "d.django_ct = %s AND d.django_id = ANY(%s)"
+                    bm25.shift(index_model, written, [ct, ids], -1)
+                    index_model.objects.bulk_create(
+                        rows,
+                        update_conflicts=True,
+                        unique_fields=["django_ct", "django_id"],
+                        update_fields=[*field_names, "boost"],
+                    )
+                    index_model.objects.filter(
+                        django_ct=get_model_ct(model),
+                        django_id__in=[r.django_id for r in rows],
+                    ).update(
+                        search_vector=SearchVector(
+                            content_field, config=self.search_config
+                        )
+                    )
+                    bm25.shift(index_model, written, [ct, ids], 1)
         except DatabaseError:
             if not self.silently_fail:
                 raise
@@ -683,9 +687,16 @@ class PostgresFTSSearchBackend(BaseSearchBackend):
                 django_id = force_str(obj_or_string.pk)
 
             index_model = get_index_model(model)
-            index_model.objects.filter(
-                django_ct=django_ct, django_id=django_id
-            ).delete()
+            with transaction.atomic():
+                bm25.shift(
+                    index_model,
+                    "d.django_ct = %s AND d.django_id = %s",
+                    [django_ct, django_id],
+                    -1,
+                )
+                index_model.objects.filter(
+                    django_ct=django_ct, django_id=django_id
+                ).delete()
         except DatabaseError:
             if not self.silently_fail:
                 raise
@@ -699,7 +710,9 @@ class PostgresFTSSearchBackend(BaseSearchBackend):
 
             for model in models:
                 index_model = get_index_model(model)
-                index_model.objects.all().delete()
+                with transaction.atomic():
+                    index_model.objects.all().delete()
+                    bm25.clear(index_model)
         except DatabaseError:
             if not self.silently_fail:
                 raise
@@ -931,13 +944,10 @@ class ORMSearchQuery(BaseSearchQuery):
         if filter_type == "content":
             if field == "content":
                 self.content_search_text = value
-                return Q(
-                    search_vector=SearchQuery(
-                        value,
-                        search_type="websearch",
-                        config=self.backend.search_config,
-                    )
-                )
+                match = bm25.matching(value, self.backend.search_config)
+                if match is None:
+                    return Q(pk__in=[])
+                return Q(search_vector=match)
             if self._is_multivalued(field):
                 return Q(**{f"{field}__contains": [value]})
             ngram_kind = self._ngram_kind(field)

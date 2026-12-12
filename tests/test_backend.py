@@ -1,3 +1,4 @@
+import math
 import os
 import pickle
 import shutil
@@ -14,7 +15,6 @@ from django.contrib.postgres.fields import ArrayField
 from django.contrib.postgres.indexes import GinIndex
 from django.contrib.postgres.search import (
     SearchQuery,
-    SearchRank,
     SearchVector,
     SearchVectorField,
 )
@@ -45,6 +45,7 @@ from haystack.query import SQ, RelatedSearchQuerySet, SearchQuerySet
 from haystack.utils.loading import UnifiedIndex
 
 import postgres_fts_backend.models as models_module
+from postgres_fts_backend import bm25
 from postgres_fts_backend.models import (
     FIELD_MAP,
     _django_field_for,
@@ -489,10 +490,11 @@ class TestScoringAndOrdering(TestCase):
             assert result.score > 0
 
     def test_words_together_rank_as_together(self):
-        """The stored vector is ranked, not its text parsed again into another: in that one each lexeme's positions
-        are words between the lexemes, so words side by side are far apart, and rank next to nothing."""
-        results = self.backend.search("default indexing behavior")
+        """The stored vector is matched, not its text parsed again into another: in that one each lexeme's positions
+        are words between the lexemes, so words side by side are far apart, and a phrase finds nothing."""
+        results = self.backend.search('"default indexing behavior"')
         assert results["hits"] == 1
+        assert results["results"][0].pk == "1"
         assert results["results"][0].score > 0.01
 
     def test_order_by_relevance(self):
@@ -3487,15 +3489,12 @@ class TestDocumentBoost(TestCase):
             django_ct="core.mockmodel", django_id="1", text="alpha beta", boost=1.0
         )
         Model.objects.update(search_vector=SearchVector("text", config="english"))
+        # written past the backend, so its statistics are made again
+        bm25.rebuild(Model)
         (row,) = list(Model.objects.search("alpha"))
-        bare_rank = SearchRank(
-            "search_vector",
-            SearchQuery("alpha", search_type="websearch", config="english"),
-            cover_density=True,
-            normalization=32,
-        )
-        (expected,) = Model.objects.annotate(r=bare_rank).values_list("r", flat=True)
-        assert row.rank == pytest.approx(expected)
+        # one document, of the index's mean length, holding the word: its BM25
+        # score is the word's idf, ln(1 + 0.5 / 1.5)
+        assert row.rank == pytest.approx(math.log(1 + 0.5 / 1.5))
 
     def test_update_stores_boost(self):
         class BoostedIndex(MockSearchIndex):
