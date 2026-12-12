@@ -112,6 +112,29 @@ def common_share() -> float:
     return float(connections["default"].options.get("COMMON_WORD_SHARE", COMMON))
 
 
+def common_words(config: str) -> frozenset[str]:
+    """The connection's ``COMMON_WORDS``, as the text configuration has them:
+    words common whatever their share (single letters among company names)."""
+    from haystack import connections  # noqa: PLC0415
+
+    listed = tuple(connections["default"].options.get("COMMON_WORDS", ()))
+    if not listed:
+        return frozenset()
+    key = (config, listed)
+    if key not in _common_words:
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT coalesce(array_agg(DISTINCT u), '{}') FROM "
+                "unnest(tsvector_to_array(to_tsvector(%s::regconfig, %s))) u",
+                [config, " ".join(listed)],
+            )
+            _common_words[key] = frozenset(cur.fetchone()[0])
+    return _common_words[key]
+
+
+_common_words: dict[tuple[str, tuple[str, ...]], frozenset[str]] = {}
+
+
 def _quoted(lexeme: str) -> str:
     return "'" + lexeme.replace("\\", "\\\\").replace("'", "''") + "'"
 
@@ -123,7 +146,9 @@ class Words(SearchQuery):
     A word is common in an index when more than ``common_share()`` of its
     documents hold it, and more than ``COMMON_AT_LEAST`` ("inc" among company
     names, "the" in prose): a word in a few documents is cheap to match, however
-    small the index. A document
+    small the index. The connection's ``COMMON_WORDS`` are common whatever
+    their share: words that say little of what a document is about, such as
+    single letters among company names. A document
     holding only common words of the query is no match for it, though the words
     still add to the rank of those that are: Lucene's common terms query. Which
     words are common depends on the index, so they are found when the query is
@@ -137,7 +162,8 @@ class Words(SearchQuery):
         index_model = compiler.query.model
         words, dfs, n, _ = statistics(index_model, self.text, self.search_config)
         common = max(common_share() * n, COMMON_AT_LEAST)
-        rare = [w for w, df in zip(words, dfs) if df <= common]
+        listed = common_words(self.search_config)
+        rare = [w for w, df in zip(words, dfs) if df <= common and w not in listed]
         joined = " | ".join(map(_quoted, rare)) or " & ".join(map(_quoted, words))
         sql = "%s::tsquery"
         if self.invert:

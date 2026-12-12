@@ -175,3 +175,31 @@ class TestCommonWords(Indexed):
     def test_a_word_in_few_documents_is_never_common(self):
         bm25.COMMON_AT_LEAST = 100  # undone by the patch's cleanup
         assert len(self.found("alpha zeta")) == 4
+
+
+class TestListedCommonWords(Indexed):
+    """COMMON_WORDS are common whatever their share: here zeta, in one document."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest.mock import patch  # noqa: PLC0415
+
+        from haystack import connections  # noqa: PLC0415
+
+        p = patch.dict(connections["default"].options, {"COMMON_WORDS": ["Zeta"]})
+        p.start()
+        self.addCleanup(p.stop)
+
+    LONG = "zeta omega alpha beta gamma delta epsilon"
+
+    def test_a_listed_word_makes_no_match(self):
+        assert set(self.found("zeta gamma")) == {"alpha beta gamma", self.LONG}
+
+    def test_a_listed_word_still_ranks(self):
+        assert self.found("zeta gamma")[0] == self.LONG
+
+    def test_a_query_of_listed_words_needs_them_all(self):
+        assert self.found("zeta") == [self.LONG]
+
+    def test_beside_a_rare_word_a_listed_word_only_ranks(self):
+        assert self.found("zeta beta") == [self.LONG, "alpha beta gamma"]

@@ -99,6 +99,20 @@ HAYSTACK_CONNECTIONS = {
     },
 }
 ```
+
+Words that say little of what a document is about can be named common whatever
+their share, `COMMON_WORDS` (single letters among company names, say, where
+"U S A" and "AT and T" would otherwise match on a letter). They are read through
+the text configuration, as the documents are:
+
+```python
+HAYSTACK_CONNECTIONS = {
+    "default": {
+        "ENGINE": "postgres_fts_backend.PostgresFTSEngine",
+        "COMMON_WORDS": list("abcdefghijklmnopqrstuvwxyz"),
+    },
+}
+```
  A word
 counts once in a document (BM25 with binary term frequency, k1 = 1.2,
 b = 0.75), and a document's length is its number of distinct words.
