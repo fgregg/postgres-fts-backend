@@ -34,7 +34,7 @@ from django.db.models import FloatField
 from django.db.models.expressions import RawSQL
 
 TOTALS = ""  # the statistics row for the index's totals: documents (df) and their summed length
-COMMON = 0.005  # the share of documents above which a word is common: see Words
+COMMON = 0.01  # the share of documents above which a word is common: see Words
 COMMON_AT_LEAST = 100  # and the documents: a word in fewer is never common
 K1 = 1.2
 B = 0.75
@@ -106,7 +106,7 @@ def clear(index_model) -> None:
 
 def common_share() -> float:
     """The share of an index's documents above which a word is common: the
-    connection's ``COMMON_WORD_SHARE``, 0.5% unless set."""
+    connection's ``COMMON_WORD_SHARE``, 1% unless set."""
     from haystack import connections  # noqa: PLC0415
 
     return float(connections["default"].options.get("COMMON_WORD_SHARE", COMMON))

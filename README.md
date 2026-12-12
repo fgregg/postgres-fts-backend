@@ -84,7 +84,7 @@ SearchQuerySet().filter(content="acme -widgets")       # acme, without widgets
 
 A quoted phrase must be found whole, and a word after `-` excludes.
 
-A word is *common* when more than 0.5% of an index's documents hold it, and more
+A word is *common* when more than 1% of an index's documents hold it, and more
 than 100 ("inc" among company names, "the" in prose). A document holding only
 common words of the query is no match for it, though those words still add to
 the rank of the documents that are; where every word of the query is common,
@@ -95,7 +95,7 @@ common word from matching most of the index. The share is a connection option:
 HAYSTACK_CONNECTIONS = {
     "default": {
         "ENGINE": "postgres_fts_backend.PostgresFTSEngine",
-        "COMMON_WORD_SHARE": 0.01,
+        "COMMON_WORD_SHARE": 0.005,
     },
 }
 ```
